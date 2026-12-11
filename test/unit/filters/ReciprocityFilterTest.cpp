@@ -39,6 +39,9 @@
 #include <pdal/PointView.hpp>
 #include <pdal/pdal_test_main.hpp>
 
+#include <algorithm>
+#include <vector>
+
 using namespace pdal;
 
 TEST(ReciprocityFilterTest, BasicTest)
@@ -154,3 +157,53 @@ TEST(ReciprocityFilterTest, InvalidThreadCount)
         EXPECT_THROW(filter.prepare(table), pdal_error);
     }
 }
+
+
+namespace pdal
+{
+
+TEST(ReciprocityFilterTest, CoincidentTie)
+{
+    using namespace Dimension;
+
+    // Three coincident points tie for one neighbor slot. Every query returns
+    // the same two IDs, so the third point is no one's neighbor and scores
+    // 200. Which ID is left out depends on the index, not on the workers.
+    std::vector<double> reference;
+    for (int threads : {1, 2, 3})
+    {
+        SCOPED_TRACE(threads);
+        PointTable table;
+        table.layout()->registerDims({Id::X, Id::Y, Id::Z});
+        BufferReader reader;
+        ReciprocityFilter filter;
+        Options options;
+        options.add("knn", 1);
+        options.add("threads", threads);
+        filter.setOptions(options);
+        filter.setInput(reader);
+        filter.prepare(table);
+        PointViewPtr src(new PointView(table));
+        for (PointId i = 0; i < 3; ++i)
+        {
+            src->setField(Id::X, i, 1.0);
+            src->setField(Id::Y, i, 1.0);
+            src->setField(Id::Z, i, 1.0);
+        }
+        reader.addView(src);
+        PointViewSet views = filter.execute(table);
+        ASSERT_EQ(views.size(), 1u);
+        ASSERT_EQ(src->size(), 3u);
+
+        std::vector<double> scores;
+        for (PointId i = 0; i < 3; ++i)
+            scores.push_back(src->getFieldAs<double>(Id::Reciprocity, i));
+        EXPECT_EQ(std::count(scores.begin(), scores.end(), 200.0), 1);
+        EXPECT_EQ(std::count(scores.begin(), scores.end(), 0.0), 2);
+        if (reference.empty())
+            reference = scores;
+        EXPECT_EQ(scores, reference);
+    }
+}
+
+} // namespace pdal
