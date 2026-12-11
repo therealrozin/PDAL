@@ -43,6 +43,11 @@
 #include <pdal/util/ProgramArgs.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,6 +56,98 @@ namespace pdal
 {
 
 using namespace Dimension;
+
+namespace
+{
+
+// The stored neighbor IDs of one point.
+struct Row
+{
+    const PointId* first;
+    const PointId* last;
+
+    const PointId* begin() const
+        { return first; }
+    const PointId* end() const
+        { return last; }
+};
+
+// Return the percentage of the neighbors of i that do not have i as a
+// neighbor.
+template<typename Neighbors>
+double reciprocity(PointId i, int knn, Neighbors neighbors)
+{
+    point_count_t uni(0);
+    for (PointId j : neighbors(i))
+    {
+        // The query point is usually among its own neighbors. Skip it.
+        if (j == i)
+            continue;
+        const auto nj = neighbors(j);
+        if (std::find(nj.begin(), nj.end(), i) == nj.end())
+            ++uni;
+    }
+    return 100.0 * uni / knn;
+}
+
+// Run process(i) for every point, splitting the points among the workers.
+// Join every started worker before rethrowing a failure.
+template<typename Process>
+void runWorkers(point_count_t npoints, int maxThreads, Process process)
+{
+    const point_count_t threads =
+        (std::min)(npoints, point_count_t(maxThreads));
+    if (threads == 1)
+    {
+        for (PointId i = 0; i < npoints; ++i)
+            process(i);
+        return;
+    }
+
+    const point_count_t chunkSize = npoints / threads;
+    const point_count_t extra = npoints % threads;
+    std::vector<std::exception_ptr> errors(threads);
+    std::atomic<bool> failed(false);
+    std::vector<std::thread> threadList;
+    threadList.reserve(threads);
+    try
+    {
+        PointId start = 0;
+        for (point_count_t t = 0; t < threads; ++t)
+        {
+            const PointId end = start + chunkSize + (t < extra);
+            threadList.emplace_back([&, t, start, end]()
+            {
+                try
+                {
+                    for (PointId i = start; i < end && !failed; ++i)
+                        process(i);
+                }
+                catch (...)
+                {
+                    errors[t] = std::current_exception();
+                    failed = true;
+                }
+            });
+            start = end;
+        }
+    }
+    catch (...)
+    {
+        failed = true;
+        for (auto& thread : threadList)
+            thread.join();
+        throw;
+    }
+
+    for (auto& thread : threadList)
+        thread.join();
+    for (auto& error : errors)
+        if (error)
+            std::rethrow_exception(error);
+}
+
+} // unnamed namespace
 
 static StaticPluginInfo const s_info
 {
@@ -91,58 +188,52 @@ void ReciprocityFilter::filter(PointView& view)
     // Build the shared index before workers access it.
     const KD3Index& kdi = view.build3dIndex();
     const point_count_t npoints = view.size();
-    const point_count_t threads = (std::min)(npoints, point_count_t(m_threads));
-    const point_count_t chunkSize = npoints / threads;
-    const point_count_t extra = npoints % threads;
-    std::vector<std::thread> threadList;
-    threadList.reserve(threads);
+    // Each neighbor list includes the query point.
+    const point_count_t request = point_count_t(int64_t(m_knn) + 1);
+    auto query = [&](PointId i) { return kdi.neighbors(i, request); };
 
-    PointId start = 0;
-    for (point_count_t t = 0; t < threads; ++t)
+    // Store every neighbor list if they fit in the budget, so that each is
+    // queried once. If they don't fit, or memory runs out while storing
+    // them, query neighbors as needed instead.
+    const point_count_t count = (std::min)(npoints, request);
+    std::unique_ptr<PointId[]> cache;
+    if (m_knn >= 0 && npoints <= m_cacheBytes / sizeof(PointId) / count)
+        cache.reset(new (std::nothrow) PointId[npoints * count]);
+    if (cache)
     {
-        const PointId end = start + chunkSize + (t < extra);
-        threadList.emplace_back([&, start, end]()
+        try
         {
-            for (PointId i = start; i < end; ++i)
-                setReciprocity(view, kdi, i);
-        });
-        start = end;
+            runWorkers(npoints, m_threads, [&](PointId i)
+            {
+                const PointIdList row = query(i);
+                std::copy(row.begin(), row.end(), cache.get() + i * count);
+            });
+        }
+        catch (const std::bad_alloc&)
+        {
+            cache.reset();
+        }
     }
 
-    for (auto& t : threadList)
-        t.join();
-}
-
-void ReciprocityFilter::setReciprocity(PointView& view, const KD3Index& kdi,
-    PointId i)
-{
-    // Find k-nearest neighbors of i.
-    PointIdList ni = kdi.neighbors(i, m_knn + 1);
-
-    // Initialize number of unidirectional neighbors to 0.
-    point_count_t uni(0);
-
-    // Visit each neighbor of i, finding its k-nearest neighbors. If i is
-    // not a nearest neighbor of one of its neighbors, increment uni.
-    for (PointId const& j : ni)
+    if (cache)
     {
-        // The query point itself will always show up as a neighbor and can
-        // be skipped.
-        if (j == i)
-            continue;
-
-        // Find k-nearest neighbors of j.
-        PointIdList nj = kdi.neighbors(j, m_knn + 1);
-
-        // If i is not a neighbor of j, increment uni.
-        if (std::find(nj.begin(), nj.end(), i) == nj.end())
-            ++uni;
+        auto stored = [&](PointId i)
+        {
+            const PointId* row = cache.get() + i * count;
+            return Row{row, row + count};
+        };
+        runWorkers(npoints, m_threads, [&](PointId i)
+        {
+            view.setField(Id::Reciprocity, i, reciprocity(i, m_knn, stored));
+        });
     }
-
-    // Compute reciprocity as percentage of neighbors that do NOT contain
-    // id as a neighbor.
-    double reciprocity = 100.0 * uni / m_knn;
-    view.setField(Id::Reciprocity, i, reciprocity);
+    else
+    {
+        runWorkers(npoints, m_threads, [&](PointId i)
+        {
+            view.setField(Id::Reciprocity, i, reciprocity(i, m_knn, query));
+        });
+    }
 }
 
 } // namespace pdal

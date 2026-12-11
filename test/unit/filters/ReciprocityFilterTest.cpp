@@ -168,11 +168,14 @@ TEST(ReciprocityFilterTest, CoincidentTie)
 
     // Three coincident points tie for one neighbor slot. Every query returns
     // the same two IDs, so the third point is no one's neighbor and scores
-    // 200. Which ID is left out depends on the index, not on the workers.
+    // 200. Which ID is left out depends on the index, not on the workers or
+    // on whether the neighbor lists are stored.
     std::vector<double> reference;
     for (int threads : {1, 2, 3})
+    for (bool stored : {true, false})
     {
         SCOPED_TRACE(threads);
+        SCOPED_TRACE(stored);
         PointTable table;
         table.layout()->registerDims({Id::X, Id::Y, Id::Z});
         BufferReader reader;
@@ -182,6 +185,8 @@ TEST(ReciprocityFilterTest, CoincidentTie)
         options.add("threads", threads);
         filter.setOptions(options);
         filter.setInput(reader);
+        if (!stored)
+            filter.m_cacheBytes = 0;
         filter.prepare(table);
         PointViewPtr src(new PointView(table));
         for (PointId i = 0; i < 3; ++i)

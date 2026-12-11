@@ -41,7 +41,6 @@
 namespace pdal
 {
 
-class KD3Index;
 class PointLayout;
 class PointView;
 
@@ -56,15 +55,17 @@ public:
     std::string getName() const;
 
 private:
+    FRIEND_TEST(ReciprocityFilterTest, CoincidentTie);
+
     int m_knn;
     int m_threads;
+    // Memory budget for storing every neighbor list.
+    size_t m_cacheBytes = 128 * 1024 * 1024;
 
     virtual void addDimensions(PointLayoutPtr layout);
     virtual void addArgs(ProgramArgs& args);
     virtual void prepared(PointTableRef table);
     virtual void filter(PointView& view);
-
-    void setReciprocity(PointView& view, const KD3Index& kdi, PointId i);
 };
 
 } // namespace pdal
